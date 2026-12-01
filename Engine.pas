@@ -235,6 +235,62 @@ begin
     end;
 end;
 
+type
+  { Где стоят фигуры: [сторона], бит (X - 1) * 8 + (Y - 1) — поле (X, Y), по порядку битов —
+    тот же порядок полей, что у обхода доски по вертикалям. }
+  TMasks = record
+    Men, Kings: array[1..2] of QWord;
+  end;
+
+var
+  { Маски позиции Board. Внутри перебора генерация ходов и оценка (процедуры с окончанием M)
+    обходят по ним только фигуры, а не все 32 тёмных поля. Маски строит корень перебора, дальше
+    их ведут ход и отмена хода; публичные CaptureMoves, SimpleMoves и FullSearch строят их
+    заново по доске. }
+  Masks: TMasks;
+
+{ Число единичных битов. Обычная функция, не inline: FPC 3.2.2, встроив этот цикл в другую
+  inline-процедуру, на выражении-аргументе возвращает 0. PopCnt без -CpCOREI — вызов
+  подпрограммы, а фигур мало, и цикл по битам быстрее. }
+function BitCount(m: QWord): Integer;
+begin
+  Result := 0;
+  while m <> 0 do
+  begin
+    Inc(Result);
+    m := m and (m - 1);
+  end;
+end;
+
+{ Бит поля (X, Y) в масках. }
+function SqBit(X, Y: Integer): QWord; inline;
+begin
+  Result := QWord(1) shl ((X - 1) * 8 + (Y - 1));
+end;
+
+{ Маски фигур доски Bd. }
+procedure MasksOf(const Bd: TBoard; out Mk: TMasks);
+var
+  i, j, v: Integer;
+begin
+  Mk := Default(TMasks);
+  for i := 1 to 8 do
+    for j := 1 to 8 do
+    begin
+      v := Bd[i, j];
+      case v of
+        1, 2: Mk.Men[v] := Mk.Men[v] or SqBit(i, j);
+        11, 12: Mk.Kings[v - 10] := Mk.Kings[v - 10] or SqBit(i, j);
+      end;
+    end;
+end;
+
+{ Маски по доске Board. }
+procedure BuildMasks;
+begin
+  MasksOf(Board, Masks);
+end;
+
 const
   { Слагаемые оценки обычной игры, не поддавков; веса подобраны
     матчами (verify/match.py). EvBack — шашка на c1 или e1 (у чёрных d8 или f8): охраняет
@@ -242,57 +298,51 @@ const
   EvBack = 300;
   EvCenter = 100;
 
-{ Слагаемые оценки за один проход по доске Bd. W и B — фигуры белых и чёрных: шашка 10000 +
-  100 за каждую горизонталь от своего края (первая — 100), +1 за каждое свободное поле
-  впереди, дамка 30000. PW и PB — охрана тыла и центр. }
-procedure EvalParts(const Bd: TBoard; out W, B, PW, PB: Integer); inline;
+{ Слагаемые оценки доски Bd с масками Mk: обходятся только шашки, дамки считаются числом битов.
+  W и B — фигуры белых и чёрных: шашка 10000 + 100 за каждую горизонталь от своего края (первая —
+  100), +1 за каждое свободное поле впереди, дамка 30000. PW и PB — охрана тыла и центр. }
+procedure EvalParts(const Bd: TBoard; const Mk: TMasks; out W, B, PW, PB: Integer); inline;
 var
-  i, j: Integer;
+  m: QWord;
+  n, i, j: Integer;
 begin
-  W := 0;
-  B := 0;
+  W := 30000 * BitCount(Mk.Kings[1]);
+  B := 30000 * BitCount(Mk.Kings[2]);
   PW := 0;
   PB := 0;
-  for i := 1 to 8 do
+  m := Mk.Men[1];
+  while m <> 0 do
   begin
-    if i mod 2 = 0 then
-      j := 2
-    else
-      j := 1;
-    while j < 9 do
-    begin
-      case Bd[i, j] of
-        1:
-          begin
-            W := W + 10000 + j * 100;
-            if (i > 1) and (Bd[i - 1, j + 1] = 0) then
-              Inc(W);
-            if (i < 8) and (Bd[i + 1, j + 1] = 0) then
-              Inc(W);
-            if (j = 1) and ((i = 3) or (i = 5)) then
-              Inc(PW, EvBack);
-            if ((j = 4) and ((i = 4) or (i = 6))) or ((j = 5) and ((i = 3) or (i = 5))) then
-              Inc(PW, EvCenter);
-          end;
-        11:
-          W := W + 30000;
-        2:
-          begin
-            B := B + 10900 - j * 100;
-            if (i > 1) and (Bd[i - 1, j - 1] = 0) then
-              Inc(B);
-            if (i < 8) and (Bd[i + 1, j - 1] = 0) then
-              Inc(B);
-            if (j = 8) and ((i = 4) or (i = 6)) then
-              Inc(PB, EvBack);
-            if ((j = 4) and ((i = 4) or (i = 6))) or ((j = 5) and ((i = 3) or (i = 5))) then
-              Inc(PB, EvCenter);
-          end;
-        12:
-          B := B + 30000;
-      end;
-      Inc(j, 2);
-    end;
+    n := BsfQWord(m);
+    m := m and (m - 1);
+    i := n shr 3 + 1;
+    j := n and 7 + 1;
+    W := W + 10000 + j * 100;
+    if (i > 1) and (Bd[i - 1, j + 1] = 0) then
+      Inc(W);
+    if (i < 8) and (Bd[i + 1, j + 1] = 0) then
+      Inc(W);
+    if (j = 1) and ((i = 3) or (i = 5)) then
+      Inc(PW, EvBack);
+    if ((j = 4) and ((i = 4) or (i = 6))) or ((j = 5) and ((i = 3) or (i = 5))) then
+      Inc(PW, EvCenter);
+  end;
+  m := Mk.Men[2];
+  while m <> 0 do
+  begin
+    n := BsfQWord(m);
+    m := m and (m - 1);
+    i := n shr 3 + 1;
+    j := n and 7 + 1;
+    B := B + 10900 - j * 100;
+    if (i > 1) and (Bd[i - 1, j - 1] = 0) then
+      Inc(B);
+    if (i < 8) and (Bd[i + 1, j - 1] = 0) then
+      Inc(B);
+    if (j = 8) and ((i = 4) or (i = 6)) then
+      Inc(PB, EvBack);
+    if ((j = 4) and ((i = 4) or (i = 6))) or ((j = 5) and ((i = 3) or (i = 5))) then
+      Inc(PB, EvCenter);
   end;
 end;
 
@@ -301,8 +351,10 @@ end;
 procedure SideScores(const Bd: TBoard; out W, B: Integer);
 var
   PW, PB: Integer;
+  Mk: TMasks;
 begin
-  EvalParts(Bd, W, B, PW, PB);
+  MasksOf(Bd, Mk);
+  EvalParts(Bd, Mk, W, B, PW, PB);
   if Poddavki then
   begin
     W := -W;
@@ -310,13 +362,13 @@ begin
   end;
 end;
 
-{ Оценка позиции для Side: разность её оценки и соперника, в обычной игре — с охраной тыла и
-  центром, в поддавках фигуры идут со знаком минус. }
-function Eval(Side: Integer): Integer;
+{ Оценка позиции Board с масками Masks для Side: разность её оценки и соперника, в обычной
+  игре — с охраной тыла и центром, в поддавках фигуры идут со знаком минус. Для перебора. }
+function EvalM(Side: Integer): Integer;
 var
   W, B, PW, PB: Integer;
 begin
-  EvalParts(Board, W, B, PW, PB);
+  EvalParts(Board, Masks, W, B, PW, PB);
   if Poddavki then
   begin
     W := -W;
@@ -331,6 +383,13 @@ begin
     Result := W - B
   else
     Result := B - W;
+end;
+
+{ То же, что EvalM, в позиции Board (маски строятся заново). }
+function Eval(Side: Integer): Integer;
+begin
+  BuildMasks;
+  Result := EvalM(Side);
 end;
 
 { ---------- Генерация ходов ---------- }
@@ -463,10 +522,11 @@ end;
 
 { Все взятия стороны. Бить обязательно до конца: серия, которая совпадает с началом более
   длинной (те же поля и те же побитые), выбрасывается. }
-procedure CaptureMoves(Side: Integer; var Count: Integer; var List: TMoveList);
+procedure CaptureMovesM(Side: Integer; var Count: Integer; var List: TMoveList);
 var
-  i, j, k, s, a, b: Integer;
+  i, j, k, s, a, b, n: Integer;
   Same: Boolean;
+  m: QWord;
 begin
   Count := 0;
   GenMan := Side;
@@ -476,22 +536,16 @@ begin
   GenPromo := PromoRow(Side);
   GenCount := @Count;
   GenList := @List;
-  for i := 1 to 8 do
+  m := Masks.Men[Side] or Masks.Kings[Side];
+  while m <> 0 do
   begin
-    if i mod 2 = 0 then
-      j := 2
-    else
-      j := 1;
-    while j < 9 do
-    begin
-      if (Board[i, j] = Side) or (Board[i, j] = Side + 10) then
-      begin
-        GenPath[0].X := i;
-        GenPath[0].Y := j;
-        JumpsFrom(i, j, 0);
-      end;
-      Inc(j, 2);
-    end;
+    n := BsfQWord(m);
+    m := m and (m - 1);
+    i := n shr 3 + 1;
+    j := n and 7 + 1;
+    GenPath[0].X := i;
+    GenPath[0].Y := j;
+    JumpsFrom(i, j, 0);
   end;
   for a := 1 to Count do
     for b := 1 to Count do
@@ -523,38 +577,21 @@ begin
       Inc(a);
 end;
 
-{ Поля строго между (X1, Y1) и (X2, Y2) свободны. }
-function PathClear(X1, Y1, X2, Y2: Integer): Boolean;
-var
-  dx, dy, X, Y: Integer;
+{ Все взятия стороны в позиции Board (маски строятся заново). }
+procedure CaptureMoves(Side: Integer; var Count: Integer; var List: TMoveList);
 begin
-  Result := True;
-  if X1 > X2 then
-    dx := -1
-  else
-    dx := 1;
-  if Y1 > Y2 then
-    dy := -1
-  else
-    dy := 1;
-  X := X1 + dx;
-  Y := Y1 + dy;
-  while Result and (X <> X2) do
-  begin
-    if Board[X, Y] <> 0 then
-      Result := False;
-    Inc(X, dx);
-    Inc(Y, dy);
-  end;
+  BuildMasks;
+  CaptureMovesM(Side, Count, List);
 end;
 
 { Все простые ходы стороны: сначала шашки, затем дамки; фигуры — по вертикалям от a к h, в
   вертикали — от первой горизонтали к восьмой. Шашка ходит сначала влево, потом вправо; дамка —
   на поля диагонали, параллельной a1–h8, слева направо, затем диагонали, параллельной a8–h1, так
   же. От порядка зависят номера ходов, а значит, и случайный выбор среди равных. }
-procedure SimpleMoves(Side: Integer; var Count: Integer; var List: TSimpleList);
+procedure SimpleMovesM(Side: Integer; var Count: Integer; var List: TSimpleList);
 var
-  i, j, k, l, dy, JLimit: Integer;
+  i, j, dy, n: Integer;
+  m: QWord;
 
   procedure Add(FX, FY, TX, TY: Integer);
   begin
@@ -565,64 +602,63 @@ var
     List[Count].TY := TY;
   end;
 
+  { Ходы дамки с (X, Y) по диагонали с наклоном DY (1 — как a1–h8, -1 — как a8–h1) слева
+    направо: левее дамки — от дальнего поля к ближнему, правее — от ближнего к дальнему. Луч
+    кончается перед первым занятым полем. }
+  procedure KingDiagonal(X, Y, DY: Integer);
+  var
+    n, t: Integer;
+  begin
+    n := 0;
+    while (X - n > 1) and (Y - DY * (n + 1) >= 1) and (Y - DY * (n + 1) <= 8) and
+      (Board[X - n - 1, Y - DY * (n + 1)] = 0) do
+      Inc(n);
+    for t := n downto 1 do
+      Add(X, Y, X - t, Y - DY * t);
+    t := 1;
+    while (X + t <= 8) and (Y + DY * t >= 1) and (Y + DY * t <= 8) and
+      (Board[X + t, Y + DY * t] = 0) do
+    begin
+      Add(X, Y, X + t, Y + DY * t);
+      Inc(t);
+    end;
+  end;
+
 begin
   Count := 0;
   if Side = 1 then
-  begin
-    dy := 1;
-    JLimit := 8;
-  end
+    dy := 1
   else
-  begin
     dy := -1;
-    JLimit := 9;
-  end;
-  for i := 1 to 8 do
+  m := Masks.Men[Side];
+  while m <> 0 do
   begin
-    if i mod 2 = 0 then
-      j := 2
-    else if Side = 1 then
-      j := 1
-    else
-      j := 3;
-    while j < JLimit do
-    begin
-      if Board[i, j] = Side then
-      begin
-        if (i > 1) and (Board[i - 1, j + dy] = 0) then
-          Add(i, j, i - 1, j + dy);
-        if (i < 8) and (Board[i + 1, j + dy] = 0) then
-          Add(i, j, i + 1, j + dy);
-      end;
-      Inc(j, 2);
-    end;
+    n := BsfQWord(m);
+    m := m and (m - 1);
+    i := n shr 3 + 1;
+    j := n and 7 + 1;
+    if (i > 1) and (Board[i - 1, j + dy] = 0) then
+      Add(i, j, i - 1, j + dy);
+    if (i < 8) and (Board[i + 1, j + dy] = 0) then
+      Add(i, j, i + 1, j + dy);
   end;
-  for i := 1 to 8 do
+  m := Masks.Kings[Side];
+  while m <> 0 do
   begin
-    if i mod 2 = 0 then
-      j := 2
-    else
-      j := 1;
-    while j < 9 do
-    begin
-      if Board[i, j] = Side + 10 then
-      begin
-        for k := Max(i - j + 1, 1) to Min(8 - j + i, 8) do
-        begin
-          l := j - i + k;
-          if (Board[k, l] = 0) and PathClear(i, j, k, l) then
-            Add(i, j, k, l);
-        end;
-        for k := Max(j + i - 8, 1) to Min(j + i - 1, 8) do
-        begin
-          l := i + j - k;
-          if (Board[k, l] = 0) and PathClear(i, j, k, l) then
-            Add(i, j, k, l);
-        end;
-      end;
-      Inc(j, 2);
-    end;
+    n := BsfQWord(m);
+    m := m and (m - 1);
+    i := n shr 3 + 1;
+    j := n and 7 + 1;
+    KingDiagonal(i, j, 1);
+    KingDiagonal(i, j, -1);
   end;
+end;
+
+{ Все простые ходы стороны в позиции Board (маски строятся заново). }
+procedure SimpleMoves(Side: Integer; var Count: Integer; var List: TSimpleList);
+begin
+  BuildMasks;
+  SimpleMovesM(Side, Count, List);
 end;
 
 { Делает взятие M стороны Side: фигура переходит с Path[0] на Path[Len] (поля могут совпасть —
@@ -631,8 +667,22 @@ end;
   дальше бьёт как дамка (так серии строит Jump). }
 procedure ApplyCapture(Side: Integer; const M: TMove);
 var
-  k: Integer;
+  k, Opp: Integer;
+  c: QWord;
 begin
+  // маски ведутся вместе с доской: фигура уходит с исходного поля, побитые снимаются
+  c := SqBit(M.Path[0].X, M.Path[0].Y);
+  if Board[M.Path[0].X, M.Path[0].Y] = Side + 10 then
+    Masks.Kings[Side] := Masks.Kings[Side] and not c
+  else
+    Masks.Men[Side] := Masks.Men[Side] and not c;
+  Opp := 3 - Side;
+  for k := 1 to M.Len do
+  begin
+    c := not SqBit(M.Caps[k].X, M.Caps[k].Y);
+    Masks.Men[Opp] := Masks.Men[Opp] and c;
+    Masks.Kings[Opp] := Masks.Kings[Opp] and c;
+  end;
   Board[M.Path[M.Len].X, M.Path[M.Len].Y] := Board[M.Path[0].X, M.Path[0].Y];
   if (M.Path[M.Len].X <> M.Path[0].X) or (M.Path[M.Len].Y <> M.Path[0].Y) then
     Board[M.Path[0].X, M.Path[0].Y] := 0;
@@ -642,10 +692,28 @@ begin
     if M.Path[k].Y = PromoRow(Side) then
       Board[M.Path[M.Len].X, M.Path[M.Len].Y] := Side + 10;
   end;
+  c := SqBit(M.Path[M.Len].X, M.Path[M.Len].Y);  // и встаёт на поле приземления
+  if Board[M.Path[M.Len].X, M.Path[M.Len].Y] = Side + 10 then
+    Masks.Kings[Side] := Masks.Kings[Side] or c
+  else
+    Masks.Men[Side] := Masks.Men[Side] or c;
 end;
 
 procedure ApplySimple(Side: Integer; const M: TSimpleMove);
+var
+  f, t: QWord;
 begin
+  f := SqBit(M.FX, M.FY);  // маски ведутся вместе с доской
+  t := SqBit(M.TX, M.TY);
+  if Board[M.FX, M.FY] = Side + 10 then
+    Masks.Kings[Side] := Masks.Kings[Side] xor f xor t
+  else if M.TY = PromoRow(Side) then
+  begin
+    Masks.Men[Side] := Masks.Men[Side] xor f;
+    Masks.Kings[Side] := Masks.Kings[Side] or t;
+  end
+  else
+    Masks.Men[Side] := Masks.Men[Side] xor f xor t;
   if M.TY = PromoRow(Side) then
     Board[M.TX, M.TY] := Side + 10
   else
@@ -656,9 +724,49 @@ end;
 { Отменяет простой ход M; Piece — фигура, которая ходила (до превращения). Поле, куда шёл
   простой ход, было пустым, поэтому копия всей доски не нужна. }
 procedure UndoSimple(const M: TSimpleMove; Piece: Integer);
+var
+  s: Integer;
+  f, t: QWord;
 begin
+  s := Piece mod 10;  // маски ведутся вместе с доской; шашка могла стать дамкой
+  f := SqBit(M.FX, M.FY);
+  t := SqBit(M.TX, M.TY);
+  if Piece > 10 then
+    Masks.Kings[s] := Masks.Kings[s] xor t xor f
+  else if Board[M.TX, M.TY] = Piece then
+    Masks.Men[s] := Masks.Men[s] xor t xor f
+  else
+  begin
+    Masks.Kings[s] := Masks.Kings[s] and not t;
+    Masks.Men[s] := Masks.Men[s] or f;
+  end;
   Board[M.FX, M.FY] := Piece;
   Board[M.TX, M.TY] := 0;
+end;
+
+type
+  TCapVals = array[1..MaxJumps] of Integer;
+
+{ Запоминает фигуру, которая бьёт взятием M, и побитые фигуры — для UndoCapture. }
+procedure SaveCapture(const M: TMove; out Piece: Integer; out CV: TCapVals); inline;
+var
+  k: Integer;
+begin
+  Piece := Board[M.Path[0].X, M.Path[0].Y];
+  for k := 1 to M.Len do
+    CV[k] := Board[M.Caps[k].X, M.Caps[k].Y];
+end;
+
+{ Отменяет взятие M: поле приземления пустеет, фигура Piece — на исходное поле, побитые — на
+  места. Поле приземления до взятия было пустым или совпадало с исходным. }
+procedure UndoCapture(const M: TMove; Piece: Integer; const CV: TCapVals); inline;
+var
+  k: Integer;
+begin
+  Board[M.Path[M.Len].X, M.Path[M.Len].Y] := 0;
+  Board[M.Path[0].X, M.Path[0].Y] := Piece;
+  for k := 1 to M.Len do
+    Board[M.Caps[k].X, M.Caps[k].Y] := CV[k];
 end;
 
 { ---------- Перебор ---------- }
@@ -703,21 +811,24 @@ var
   него оценивается для соперника — со знаком минус и перевёрнутым окном (-Beta, -Alpha). }
 function QSearch(Mover, Alpha, Beta, Ply: Integer): Integer;
 var
-  m, V: Integer;
-  Save: TBoard;
+  SavedMasks: TMasks;
+  m, V, Piece: Integer;
+  CV: TCapVals;
 begin
   if Ply > MaxQPly then
-    Exit(Eval(Mover));
-  CaptureMoves(Mover, QCnt[Ply], QList[Ply]);
+    Exit(EvalM(Mover));
+  CaptureMovesM(Mover, QCnt[Ply], QList[Ply]);
   if QCnt[Ply] = 0 then
-    Exit(Eval(Mover));
+    Exit(EvalM(Mover));
   Result := -Inf;
   for m := 1 to QCnt[Ply] do
   begin
-    CopyBoard(Save, Board);
+    SaveCapture(QList[Ply][m], Piece, CV);
+    SavedMasks := Masks;
     ApplyCapture(Mover, QList[Ply][m]);
     V := -QSearch(3 - Mover, -Beta, -Alpha, Ply + 1);
-    CopyBoard(Board, Save);
+    UndoCapture(QList[Ply][m], Piece, CV);
+    Masks := SavedMasks;
     Result := Max(Result, V);
     Alpha := Max(Alpha, Result);
     if Alpha >= Beta then
@@ -725,30 +836,35 @@ begin
   end;
 end;
 
+function FullSearchM(Side, Depth: Integer): Integer; forward;
+
 { Худший для Side результат по всем ответам соперника на уже сделанный ход; листья — после
   доигрывания взятий. }
 function ReplyValue(Side, Depth: Integer): Integer;
 var
+  SavedMasks: TMasks;
   Opp, r, Piece: Integer;
   Save2: TBoard;
   Mv: TSimpleMove;
 begin
   Opp := 3 - Side;
-  CaptureMoves(Opp, CapCntD[Opp, Depth], CapListD[Opp, Depth]);
+  CaptureMovesM(Opp, CapCntD[Opp, Depth], CapListD[Opp, Depth]);
   Result := Inf;
   for r := 1 to CapCntD[Opp, Depth] do
   begin
     CopyBoard(Save2, Board);
+    SavedMasks := Masks;
     ApplyCapture(Opp, CapListD[Opp, Depth][r]);
     if Depth = 1 then
       Result := Min(Result, QSearch(Side, -Inf - 1, Inf + 1, 1))
     else
-      Result := Min(Result, FullSearch(Side, Depth - 1));
+      Result := Min(Result, FullSearchM(Side, Depth - 1));
     CopyBoard(Board, Save2);
+    Masks := SavedMasks;
   end;
   if CapCntD[Opp, Depth] = 0 then
   begin
-    SimpleMoves(Opp, SimCntD[Opp, Depth], SimListD[Opp, Depth]);
+    SimpleMovesM(Opp, SimCntD[Opp, Depth], SimListD[Opp, Depth]);
     if (SimCntD[Opp, Depth] = 0) and Poddavki then
       Result := -Inf;
     for r := 1 to SimCntD[Opp, Depth] do
@@ -759,7 +875,7 @@ begin
       if Depth = 1 then
         Result := Min(Result, QSearch(Side, -Inf - 1, Inf + 1, 1))
       else
-        Result := Min(Result, FullSearch(Side, Depth - 1));
+        Result := Min(Result, FullSearchM(Side, Depth - 1));
       UndoSimple(Mv, Piece);
     end;
   end;
@@ -768,8 +884,9 @@ end;
 { Полный перебор без отсечений: лучшая для Side оценка на Depth полных ходов вперёд. Эталон
   для проверки альфа-беты (verify/abcheck). На корне (Depth = уровень стороны) оценки ходов
   пишутся в RootValues[Side]; у вложенных узлов Depth меньше, и туда они не пишут. }
-function FullSearch(Side, Depth: Integer): Integer;
+function FullSearchM(Side, Depth: Integer): Integer;
 var
+  SavedMasks: TMasks;
   m, V, Piece: Integer;
   Save1: TBoard;
   Mv: TSimpleMove;
@@ -778,21 +895,23 @@ begin
   SearchPoll;
   if Closing or StopSearch then
     Exit;
-  CaptureMoves(Side, CapCntD[Side, Depth], CapListD[Side, Depth]);
+  CaptureMovesM(Side, CapCntD[Side, Depth], CapListD[Side, Depth]);
   if CapCntD[Side, Depth] > 0 then
     for m := 1 to CapCntD[Side, Depth] do
     begin
       CopyBoard(Save1, Board);
+      SavedMasks := Masks;
       ApplyCapture(Side, CapListD[Side, Depth][m]);
       V := ReplyValue(Side, Depth);
       if Depth = Level(Side) then
         RootValues[Side][m] := V;
       Result := Max(Result, V);
       CopyBoard(Board, Save1);
+      Masks := SavedMasks;
     end
   else
   begin
-    SimpleMoves(Side, SimCntD[Side, Depth], SimListD[Side, Depth]);
+    SimpleMovesM(Side, SimCntD[Side, Depth], SimListD[Side, Depth]);
     if (SimCntD[Side, Depth] = 0) and Poddavki then
       Result := Inf;
     for m := 1 to SimCntD[Side, Depth] do
@@ -807,6 +926,13 @@ begin
       UndoSimple(Mv, Piece);
     end;
   end;
+end;
+
+{ Полный перебор в позиции Board (маски строятся заново). }
+function FullSearch(Side, Depth: Integer): Integer;
+begin
+  BuildMasks;
+  Result := FullSearchM(Side, Depth);
 end;
 
 { ---------- Альфа-бета ---------- }
@@ -975,21 +1101,21 @@ begin
 end;
 
 { Ключ позиции после взятия M по ключу Key до него: меняются только клетки «откуда», «куда»
-  (это может быть одна клетка — дамка вернулась на поле) и побитые. Before — доска до взятия,
-  Board — после. }
-function KeyAfterCapture(Key: QWord; const Before: TBoard; const M: TMove): QWord;
+  (это может быть одна клетка — дамка вернулась на поле) и побитые. Piece — фигура, которая
+  била, CV — побитые фигуры (SaveCapture), Board — доска после взятия. }
+function KeyAfterCapture(Key: QWord; const M: TMove; Piece: Integer; const CV: TCapVals): QWord;
 var
   k: Integer;
 begin
   Result := Key;
   with M.Path[0] do
-    Result := Result xor Zobrist[X, Y, Before[X, Y]] xor Zobrist[X, Y, Board[X, Y]];
+    Result := Result xor Zobrist[X, Y, Piece] xor Zobrist[X, Y, Board[X, Y]];
   with M.Path[M.Len] do
     if (X <> M.Path[0].X) or (Y <> M.Path[0].Y) then
-      Result := Result xor Zobrist[X, Y, Before[X, Y]] xor Zobrist[X, Y, Board[X, Y]];
+      Result := Result xor Zobrist[X, Y, Board[X, Y]];
   for k := 1 to M.Len do
     with M.Caps[k] do
-      Result := Result xor Zobrist[X, Y, Before[X, Y]] xor Zobrist[X, Y, Board[X, Y]];
+      Result := Result xor Zobrist[X, Y, CV[k]] xor Zobrist[X, Y, Board[X, Y]];
 end;
 
 { Ключ позиции после простого хода M по ключу Key до него; Piece — фигура, которая ходила,
@@ -1080,20 +1206,34 @@ end;
   обходом всей доски. Окно опрашивается и перебор прерывается в узлах стороны корня. }
 function ABNode(Mover, Depth, Alpha, Beta: Integer; Reply: Boolean; PosKey: QWord): Integer;
 var
+  SavedMasks: TMasks;
   m, Count, Piece, V, Alpha0, Beta0: Integer;
-  Save: TBoard;
+  CV: TCapVals;
   Key, ChildKey: QWord;
   First, Best, Mv: TSimpleMove;
 
-  { Оценка для Mover позиции после его хода; ChildKey — её ключ. }
-  function Child: Integer;
+  { Оценка для Mover позиции после его хода с окном (A, B); ChildKey — её ключ. }
+  function Child(A, B: Integer): Integer;
   begin
     if not Reply then
-      Result := -ABNode(3 - Mover, Depth, -Beta, -Alpha, True, ChildKey)
+      Result := -ABNode(3 - Mover, Depth, -B, -A, True, ChildKey)
     else if Depth = 1 then
-      Result := -QSearch(3 - Mover, -Beta, -Alpha, 1)
+      Result := -QSearch(3 - Mover, -B, -A, 1)
     else
-      Result := -ABNode(3 - Mover, Depth - 1, -Beta, -Alpha, False, ChildKey);
+      Result := -ABNode(3 - Mover, Depth - 1, -B, -A, False, ChildKey);
+  end;
+
+  { Оценка m-го хода (principal variation search): первый ход — с окном (Alpha, Beta), остальные
+    сначала с нулевым окном (Alpha, Alpha + 1): доказать, что ход не лучше найденного, дешевле,
+    чем посчитать его оценку. Оказался лучше — пересчёт с окном (Alpha, Beta). Оценка внутри
+    окна та же, что без нулевого окна; меняются только границы. }
+  function PVChild(m: Integer): Integer;
+  begin
+    if m = 1 then
+      Exit(Child(Alpha, Beta));
+    Result := Child(Alpha, Alpha + 1);
+    if (Result > Alpha) and (Result < Beta) then
+      Result := Child(Alpha, Beta);
   end;
 
 begin
@@ -1104,6 +1244,16 @@ begin
     if Closing or StopSearch then
       Exit;
   end;
+  {$IFDEF CHECKMASKS}  // отладка: маски сверяются с доской в каждом узле
+  SavedMasks := Masks;
+  BuildMasks;
+  if (SavedMasks.Men[1] <> Masks.Men[1]) or (SavedMasks.Men[2] <> Masks.Men[2])
+    or (SavedMasks.Kings[1] <> Masks.Kings[1]) or (SavedMasks.Kings[2] <> Masks.Kings[2]) then
+  begin
+    WriteLn('MASKS MISMATCH');
+    Halt(4);
+  end;
+  {$ENDIF}
   {$IFDEF CHECKKEY}
   if PosKey <> BoardKey then
   begin
@@ -1119,17 +1269,19 @@ begin
   Alpha0 := Alpha;
   Beta0 := Beta;
   Best.FX := 0;
-  CaptureMoves(Mover, CapCntD[Mover, Depth], CapListD[Mover, Depth]);
+  CaptureMovesM(Mover, CapCntD[Mover, Depth], CapListD[Mover, Depth]);
   Count := CapCntD[Mover, Depth];
   if Count > 0 then
   begin
     for m := 1 to Count do
     begin
-      CopyBoard(Save, Board);
+      SaveCapture(CapListD[Mover, Depth][m], Piece, CV);
+      SavedMasks := Masks;
       ApplyCapture(Mover, CapListD[Mover, Depth][m]);
-      ChildKey := KeyAfterCapture(PosKey, Save, CapListD[Mover, Depth][m]);
-      V := Child;
-      CopyBoard(Board, Save);
+      ChildKey := KeyAfterCapture(PosKey, CapListD[Mover, Depth][m], Piece, CV);
+      V := PVChild(m);
+      UndoCapture(CapListD[Mover, Depth][m], Piece, CV);
+      Masks := SavedMasks;
       Result := Max(Result, V);
       Alpha := Max(Alpha, Result);
       if Alpha >= Beta then
@@ -1138,7 +1290,7 @@ begin
   end
   else
   begin
-    SimpleMoves(Mover, SimCntD[Mover, Depth], SimListD[Mover, Depth]);
+    SimpleMovesM(Mover, SimCntD[Mover, Depth], SimListD[Mover, Depth]);
     Count := SimCntD[Mover, Depth];
     if (Count = 0) and Poddavki then
       Result := Inf;  // в поддавках ходить нечем — выигрыш
@@ -1150,7 +1302,7 @@ begin
       Piece := Board[Mv.FX, Mv.FY];
       ApplySimple(Mover, Mv);
       ChildKey := KeyAfterSimple(PosKey, Mv, Piece);
-      V := Child;
+      V := PVChild(m);
       UndoSimple(Mv, Piece);
       if (m = 1) or (V > Result) then
         Best := Mv;
@@ -1166,16 +1318,19 @@ begin
   TTStore(Key, Depth, Result, Alpha0, Beta0, Best);
 end;
 
-{ Корень альфа-беты. Каждый ход считается с окном (лучшее - 1, бесконечность): оценка
-  точна у всякого хода, который не хуже уже найденного лучшего, поэтому набор равных
-  лучших ходов — тот же, что у полного перебора, и случайный выбор среди них не меняется.
-  Ходы хуже получают лишь верхнюю границу и в выбор не попадают.
+{ Корень альфа-беты. Каждый ход сначала проверяется нулевым окном (лучшее - 1, лучшее), а не
+  хуже найденного лучшего — пересчитывается с окном (лучшее - 1, бесконечность): оценка точна
+  у всякого такого хода, поэтому набор равных лучших ходов — тот же, что у полного перебора, и
+  случайный выбор среди них не меняется. Ходы хуже получают лишь верхнюю границу и в выбор не
+  попадают.
   Перебор идёт с углублением (iterative deepening): уровни 1, 2, … Depth, и на каждом ходы
   корня смотрятся в порядке оценок предыдущего уровня — лучший первым, тогда остальные
   отсекаются быстрее. Оценки пишутся на места ходов в списке, номера ходов не меняются. }
 function ABRoot(Side, Depth: Integer): Integer;
 var
+  SavedMasks: TMasks;
   m, k, d, n, t, V, Piece: Integer;
+  CV: TCapVals;
   Caps: Boolean;
   Save1: TBoard;
   Order: TIntList;
@@ -1186,17 +1341,18 @@ begin
   FillChar(Killers, SizeOf(Killers), 0);
   FillChar(History, SizeOf(History), 0);
   TTNewSearch;
+  BuildMasks;  // дальше маски ведут ход и отмена хода
   SearchPoll;
   if Closing or StopSearch then
     Exit;
   RootKey := BoardKey;  // дальше ключи узлов считаются по изменённым клеткам
-  CaptureMoves(Side, CapCntD[Side, Depth], CapListD[Side, Depth]);
+  CaptureMovesM(Side, CapCntD[Side, Depth], CapListD[Side, Depth]);
   Caps := CapCntD[Side, Depth] > 0;
   if Caps then
     n := CapCntD[Side, Depth]
   else
   begin
-    SimpleMoves(Side, SimCntD[Side, Depth], SimListD[Side, Depth]);
+    SimpleMovesM(Side, SimCntD[Side, Depth], SimListD[Side, Depth]);
     n := SimCntD[Side, Depth];
     if (n = 0) and Poddavki then
       Result := Inf;
@@ -1228,10 +1384,12 @@ begin
     begin
       m := Order[k];
       CopyBoard(Save1, Board);
+      SavedMasks := Masks;
       if Caps then
       begin
+        SaveCapture(CapListD[Side, Depth][m], Piece, CV);
         ApplyCapture(Side, CapListD[Side, Depth][m]);
-        ChildKey := KeyAfterCapture(RootKey, Save1, CapListD[Side, Depth][m]);
+        ChildKey := KeyAfterCapture(RootKey, CapListD[Side, Depth][m], Piece, CV);
       end
       else
       begin
@@ -1240,10 +1398,19 @@ begin
         ApplySimple(Side, SimListD[Side, Depth][m]);
         ChildKey := KeyAfterSimple(RootKey, SimListD[Side, Depth][m], Piece);
       end;
-      V := -ABNode(3 - Side, d, -Inf - 1, 1 - Result, True, ChildKey);
+      if Result = -Inf then
+        V := -ABNode(3 - Side, d, -Inf - 1, 1 - Result, True, ChildKey)
+      else
+      begin
+        // нулевое окно (лучшее - 1, лучшее): не хуже ли ход лучшего; не хуже — точная оценка
+        V := -ABNode(3 - Side, d, -Result, 1 - Result, True, ChildKey);
+        if V >= Result then
+          V := -ABNode(3 - Side, d, -Inf - 1, 1 - Result, True, ChildKey);
+      end;
       Vals^[m] := V;
       Result := Max(Result, V);
       CopyBoard(Board, Save1);
+      Masks := SavedMasks;
     end;
   end;
 end;
