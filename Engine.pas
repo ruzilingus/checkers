@@ -292,15 +292,22 @@ begin
 end;
 
 const
-  { Слагаемые оценки обычной игры, не поддавков; веса подобраны
-    матчами (verify/match.py). EvBack — шашка на c1 или e1 (у чёрных d8 или f8): охраняет
-    тыл, не пускает соперника в дамки. EvCenter — шашка в центре: c5, d4, e5, f4. }
-  EvBack = 300;
-  EvCenter = 100;
+  { Слагаемые оценки обычной игры, не поддавков. EvBack — шашка на c1 или e1 (у чёрных d8 или
+    f8): охраняет тыл, не пускает соперника в дамки. EvCenter — шашка в центре: c5, d4, e5, f4.
+    EvRow — надбавка шашке на её 2..6-й горизонтали (считая от своего края), EvNear7 и
+    EvNearFree7 — на 7-й, когда поле превращения впереди занято и когда свободно. EvKing — к
+    цене дамки. Веса подобраны SPSA по партиям движка с самим собой и проверены матчами против
+    прежних (verify/match.py). }
+  EvBack = 600;
+  EvCenter = 301;
+  EvRow: array[2..6] of Integer = (-25, -104, -10, -123, 745);
+  EvNear7 = 721;
+  EvNearFree7 = 2715;
+  EvKing = -6463;
 
 { Слагаемые оценки доски Bd с масками Mk: обходятся только шашки, дамки считаются числом битов.
   W и B — фигуры белых и чёрных: шашка 10000 + 100 за каждую горизонталь от своего края (первая —
-  100), +1 за каждое свободное поле впереди, дамка 30000. PW и PB — охрана тыла и центр. }
+  100), +1 за каждое свободное поле впереди, дамка 30000. PW и PB — слагаемые обычной игры. }
 procedure EvalParts(const Bd: TBoard; const Mk: TMasks; out W, B, PW, PB: Integer); inline;
 var
   m: QWord;
@@ -308,8 +315,8 @@ var
 begin
   W := 30000 * BitCount(Mk.Kings[1]);
   B := 30000 * BitCount(Mk.Kings[2]);
-  PW := 0;
-  PB := 0;
+  PW := EvKing * BitCount(Mk.Kings[1]);
+  PB := EvKing * BitCount(Mk.Kings[2]);
   m := Mk.Men[1];
   while m <> 0 do
   begin
@@ -326,6 +333,15 @@ begin
       Inc(PW, EvBack);
     if ((j = 4) and ((i = 4) or (i = 6))) or ((j = 5) and ((i = 3) or (i = 5))) then
       Inc(PW, EvCenter);
+    if (j >= 2) and (j <= 6) then
+      Inc(PW, EvRow[j])
+    else if j = 7 then
+    begin
+      if ((i > 1) and (Bd[i - 1, 8] = 0)) or ((i < 8) and (Bd[i + 1, 8] = 0)) then
+        Inc(PW, EvNearFree7)
+      else
+        Inc(PW, EvNear7);
+    end;
   end;
   m := Mk.Men[2];
   while m <> 0 do
@@ -343,6 +359,15 @@ begin
       Inc(PB, EvBack);
     if ((j = 4) and ((i = 4) or (i = 6))) or ((j = 5) and ((i = 3) or (i = 5))) then
       Inc(PB, EvCenter);
+    if (j >= 3) and (j <= 7) then
+      Inc(PB, EvRow[9 - j])
+    else if j = 2 then
+    begin
+      if ((i > 1) and (Bd[i - 1, 1] = 0)) or ((i < 8) and (Bd[i + 1, 1] = 0)) then
+        Inc(PB, EvNearFree7)
+      else
+        Inc(PB, EvNear7);
+    end;
   end;
 end;
 
