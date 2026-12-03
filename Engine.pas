@@ -26,6 +26,9 @@ const
   MaxDepth = 10;   // уровней перебора
   MaxJumps = 12;   // прыжков в одном взятии
   Inf = 666666666;
+  { Оценки дальше MateBound от нуля — выигрыш или проигрыш: Inf минус расстояние до конца партии
+    в полуходах от корня. }
+  MateBound = Inf - 1000;
   { Ходов в одном списке, с большим запасом: взятия сначала записываются все, включая
     неполные серии дамки, и только потом лишние выбрасываются. }
   ListCap = 400;
@@ -794,6 +797,74 @@ begin
     Board[M.Caps[k].X, M.Caps[k].Y] := CV[k];
 end;
 
+{$IFDEF CHECKHASMOVE}
+{ Есть ли у стороны простой ход — обходом фигур, для сверки с HasMoveM. }
+function HasMoveLoop(Side: Integer): Boolean;
+var
+  m: QWord;
+  n, i, j, dy: Integer;
+begin
+  Result := True;
+  if Side = 1 then
+    dy := 1
+  else
+    dy := -1;
+  m := Masks.Men[Side];
+  while m <> 0 do
+  begin
+    n := BsfQWord(m);
+    m := m and (m - 1);
+    i := n shr 3 + 1;
+    j := n and 7 + 1;
+    if (j + dy >= 1) and (j + dy <= 8) and (((i > 1) and (Board[i - 1, j + dy] = 0))
+      or ((i < 8) and (Board[i + 1, j + dy] = 0))) then
+      Exit;
+  end;
+  m := Masks.Kings[Side];
+  while m <> 0 do
+  begin
+    n := BsfQWord(m);
+    m := m and (m - 1);
+    i := n shr 3 + 1;
+    j := n and 7 + 1;
+    if ((i > 1) and (j > 1) and (Board[i - 1, j - 1] = 0))
+      or ((i > 1) and (j < 8) and (Board[i - 1, j + 1] = 0))
+      or ((i < 8) and (j > 1) and (Board[i + 1, j - 1] = 0))
+      or ((i < 8) and (j < 8) and (Board[i + 1, j + 1] = 0)) then
+      Exit;
+  end;
+  Result := False;
+end;
+{$ENDIF}
+
+const
+  DarkSquares = QWord($AA55AA55AA55AA55);  // тёмные поля: бит (X - 1) * 8 + (Y - 1), X + Y чётно
+
+{ Есть ли у стороны простой ход: у шашки — свободное поле впереди, у дамки — свободное соседнее
+  поле. Считается масками без обхода фигур: shl 9 — шаг на (X + 1, Y + 1), shr 7 — на
+  (X - 1, Y + 1), shl 7 — на (X + 1, Y - 1), shr 9 — на (X - 1, Y - 1). Шаг за край доски уходит
+  за пределы слова или попадает на светлое поле, которого нет в DarkSquares. }
+function HasMoveM(Side: Integer): Boolean;
+var
+  Free, Up, Down: QWord;
+begin
+  Free := DarkSquares and not (Masks.Men[1] or Masks.Men[2] or Masks.Kings[1] or Masks.Kings[2]);
+  Up := Masks.Kings[Side];  // кто ходит к восьмой горизонтали (Y + 1)
+  Down := Up;  // кто ходит к первой (Y - 1)
+  if Side = 1 then
+    Up := Up or Masks.Men[1]
+  else
+    Down := Down or Masks.Men[2];
+  Result := (((Up shl 9) or (Up shr 7) or (Down shl 7) or (Down shr 9)) and Free) <> 0;
+  {$IFDEF CHECKHASMOVE}
+  if Result <> HasMoveLoop(Side) then
+  begin
+    WriteLn('HasMoveM mismatch');
+    Halt(3);
+  end;
+  {$ENDIF}
+end;
+
 { ---------- Перебор ---------- }
 
 const
@@ -822,8 +893,9 @@ end;
   обязательно, поэтому позиция, где ходящая сторона может бить, ещё не решена: без
   доигрывания размен, начатый на последнем ходу перебора, оценивается так, будто ответить на
   него нельзя. Взятия разыгрываются до позиции, где ходящей стороне бить нечего, и
-  оценивается уже она. Окно (Alpha, Beta) — как в альфа-бете, с бесконечным окном это полный
-  перебор взятий. }
+  оценивается уже она. Если у неё нет и простого хода (фигуры заперты или их не осталось),
+  партия кончена: это проигрыш, в поддавках выигрыш, а не оценка по материалу. Окно
+  (Alpha, Beta) — как в альфа-бете, с бесконечным окном это полный перебор взятий. }
 
 const
   MaxQPly = 32;  // взятий подряд не больше, чем фигур на доске
@@ -833,26 +905,33 @@ var
   QList: array[1..MaxQPly] of TMoveList;
 
 { Оценка листа для ходящей стороны Mover (negamax): лучшее для неё взятие, а позиция после
-  него оценивается для соперника — со знаком минус и перевёрнутым окном (-Beta, -Alpha). }
-function QSearch(Mover, Alpha, Beta, Ply: Integer): Integer;
+  него оценивается для соперника — со знаком минус и перевёрнутым окном (-Beta, -Alpha).
+  QPly — номер взятия подряд (строка QCnt и QList), Ply — полуходов от корня. }
+function QSearch(Mover, Alpha, Beta, QPly, Ply: Integer): Integer;
 var
   SavedMasks: TMasks;
   m, V, Piece: Integer;
   CV: TCapVals;
 begin
-  if Ply > MaxQPly then
+  if QPly > MaxQPly then
     Exit(EvalM(Mover));
-  CaptureMovesM(Mover, QCnt[Ply], QList[Ply]);
-  if QCnt[Ply] = 0 then
-    Exit(EvalM(Mover));
-  Result := -Inf;
-  for m := 1 to QCnt[Ply] do
+  CaptureMovesM(Mover, QCnt[QPly], QList[QPly]);
+  if QCnt[QPly] = 0 then
   begin
-    SaveCapture(QList[Ply][m], Piece, CV);
+    if HasMoveM(Mover) then
+      Exit(EvalM(Mover));
+    if Poddavki then  // ходить нечем — конец партии
+      Exit(Inf - Ply);
+    Exit(-Inf + Ply);
+  end;
+  Result := -Inf;
+  for m := 1 to QCnt[QPly] do
+  begin
+    SaveCapture(QList[QPly][m], Piece, CV);
     SavedMasks := Masks;
-    ApplyCapture(Mover, QList[Ply][m]);
-    V := -QSearch(3 - Mover, -Beta, -Alpha, Ply + 1);
-    UndoCapture(QList[Ply][m], Piece, CV);
+    ApplyCapture(Mover, QList[QPly][m]);
+    V := -QSearch(3 - Mover, -Beta, -Alpha, QPly + 1, Ply + 1);
+    UndoCapture(QList[QPly][m], Piece, CV);
     Masks := SavedMasks;
     Result := Max(Result, V);
     Alpha := Max(Alpha, Result);
@@ -861,11 +940,11 @@ begin
   end;
 end;
 
-function FullSearchM(Side, Depth: Integer): Integer; forward;
+function FullSearchM(Side, Depth, Ply: Integer): Integer; forward;
 
 { Худший для Side результат по всем ответам соперника на уже сделанный ход; листья — после
-  доигрывания взятий. }
-function ReplyValue(Side, Depth: Integer): Integer;
+  доигрывания взятий. Ply — полуходов от корня до позиции, где отвечает соперник. }
+function ReplyValue(Side, Depth, Ply: Integer): Integer;
 var
   SavedMasks: TMasks;
   Opp, r, Piece: Integer;
@@ -881,26 +960,29 @@ begin
     SavedMasks := Masks;
     ApplyCapture(Opp, CapListD[Opp, Depth][r]);
     if Depth = 1 then
-      Result := Min(Result, QSearch(Side, -Inf - 1, Inf + 1, 1))
+      Result := Min(Result, QSearch(Side, -Inf - 1, Inf + 1, 1, Ply + 1))
     else
-      Result := Min(Result, FullSearchM(Side, Depth - 1));
+      Result := Min(Result, FullSearchM(Side, Depth - 1, Ply + 1));
     CopyBoard(Board, Save2);
     Masks := SavedMasks;
   end;
   if CapCntD[Opp, Depth] = 0 then
   begin
     SimpleMovesM(Opp, SimCntD[Opp, Depth], SimListD[Opp, Depth]);
-    if (SimCntD[Opp, Depth] = 0) and Poddavki then
-      Result := -Inf;
+    if SimCntD[Opp, Depth] = 0 then  // сопернику ходить нечем — конец партии
+      if Poddavki then
+        Result := -Inf + Ply
+      else
+        Result := Inf - Ply;
     for r := 1 to SimCntD[Opp, Depth] do
     begin
       Mv := SimListD[Opp, Depth][r];
       Piece := Board[Mv.FX, Mv.FY];
       ApplySimple(Opp, Mv);
       if Depth = 1 then
-        Result := Min(Result, QSearch(Side, -Inf - 1, Inf + 1, 1))
+        Result := Min(Result, QSearch(Side, -Inf - 1, Inf + 1, 1, Ply + 1))
       else
-        Result := Min(Result, FullSearchM(Side, Depth - 1));
+        Result := Min(Result, FullSearchM(Side, Depth - 1, Ply + 1));
       UndoSimple(Mv, Piece);
     end;
   end;
@@ -908,8 +990,9 @@ end;
 
 { Полный перебор без отсечений: лучшая для Side оценка на Depth полных ходов вперёд. Эталон
   для проверки альфа-беты (verify/abcheck). На корне (Depth = уровень стороны) оценки ходов
-  пишутся в RootValues[Side]; у вложенных узлов Depth меньше, и туда они не пишут. }
-function FullSearchM(Side, Depth: Integer): Integer;
+  пишутся в RootValues[Side]; у вложенных узлов Depth меньше, и туда они не пишут. Ply —
+  полуходов от корня: конец партии оценивается как в альфа-бете, Inf минус расстояние. }
+function FullSearchM(Side, Depth, Ply: Integer): Integer;
 var
   SavedMasks: TMasks;
   m, V, Piece: Integer;
@@ -927,7 +1010,7 @@ begin
       CopyBoard(Save1, Board);
       SavedMasks := Masks;
       ApplyCapture(Side, CapListD[Side, Depth][m]);
-      V := ReplyValue(Side, Depth);
+      V := ReplyValue(Side, Depth, Ply + 1);
       if Depth = Level(Side) then
         RootValues[Side][m] := V;
       Result := Max(Result, V);
@@ -937,14 +1020,17 @@ begin
   else
   begin
     SimpleMovesM(Side, SimCntD[Side, Depth], SimListD[Side, Depth]);
-    if (SimCntD[Side, Depth] = 0) and Poddavki then
-      Result := Inf;
+    if SimCntD[Side, Depth] = 0 then  // ходить нечем — конец партии
+      if Poddavki then
+        Result := Inf - Ply
+      else
+        Result := -Inf + Ply;
     for m := 1 to SimCntD[Side, Depth] do
     begin
       Mv := SimListD[Side, Depth][m];
       Piece := Board[Mv.FX, Mv.FY];
       ApplySimple(Side, Mv);
-      V := ReplyValue(Side, Depth);
+      V := ReplyValue(Side, Depth, Ply + 1);
       if Depth = Level(Side) then
         RootValues[Side][m] := V;
       Result := Max(Result, V);
@@ -957,7 +1043,7 @@ end;
 function FullSearch(Side, Depth: Integer): Integer;
 begin
   BuildMasks;
-  Result := FullSearchM(Side, Depth);
+  Result := FullSearchM(Side, Depth, 0);
 end;
 
 { ---------- Альфа-бета ---------- }
@@ -1059,11 +1145,14 @@ begin
 end;
 
 { Ищет узел Key в таблице. Move — лучший простой ход из записи (MFX = 0 — нет). True, если
-  запись той же глубины решает узел при окне (Alpha, Beta); тогда её оценка — в V. }
-function TTProbe(Key: QWord; Depth, Alpha, Beta: Integer; out V: Integer;
+  запись той же глубины решает узел при окне (Alpha, Beta); тогда её оценка — в V. Выигрыш
+  в записи отсчитан от узла, а не от корня, и здесь переводится к корню по Ply: та же позиция
+  на другом расстоянии от корня — тот же выигрыш, но ближе или дальше. }
+function TTProbe(Key: QWord; Depth, Alpha, Beta, Ply: Integer; out V: Integer;
   out Move: TSimpleMove): Boolean;
 var
   E: PTransEntry;
+  T: Integer;
 begin
   Result := False;
   E := @TT[Key and TTMask];
@@ -1076,20 +1165,25 @@ begin
   Move.FY := E^.MFY;
   Move.TX := E^.MTX;
   Move.TY := E^.MTY;
+  T := E^.Value;  // выигрыш хранится от узла, здесь — от корня
+  if T > MateBound then
+    Dec(T, Ply)
+  else if T < -MateBound then
+    Inc(T, Ply);
   if E^.Depth = Depth then
     case E^.Flag of
       TTExact: Result := True;
-      TTLower: Result := E^.Value >= Beta;
-      TTUpper: Result := E^.Value <= Alpha;
+      TTLower: Result := T >= Beta;
+      TTUpper: Result := T <= Alpha;
     end;
   if Result then
-    V := E^.Value;
+    V := T;
 end;
 
 { Запоминает итог V узла Key, посчитанного с окном (Alpha, Beta). Прерванный перебор итога
   не даёт и не запоминается. Запись другой позиции этого перебора с большей глубиной не
-  вытесняется: её перебор стоил дороже. }
-procedure TTStore(Key: QWord; Depth, V, Alpha, Beta: Integer; const Move: TSimpleMove);
+  вытесняется: её перебор стоил дороже. Ply — полуходов от корня до узла (см. TTProbe). }
+procedure TTStore(Key: QWord; Depth, V, Alpha, Beta, Ply: Integer; const Move: TSimpleMove);
 var
   E: PTransEntry;
 begin
@@ -1101,7 +1195,12 @@ begin
   E^.Key := Key;
   E^.Gen := TTGen;
   E^.Depth := Depth;
-  E^.Value := V;
+  if V > MateBound then  // выигрыш — от узла, а не от корня
+    E^.Value := V + Ply
+  else if V < -MateBound then
+    E^.Value := V - Ply
+  else
+    E^.Value := V;
   if V <= Alpha then
     E^.Flag := TTUpper
   else if V >= Beta then
@@ -1228,8 +1327,11 @@ end;
   соперника стороне корня: после него глубина уменьшается, а на глубине 1 начинается
   доигрывание взятий; у него свой ключ в таблице транспозиций (ZReply) и свои ходы-убийцы.
   PosKey — ключ позиции (BoardKey): у детей он считается по клеткам, которые изменил ход, а не
-  обходом всей доски. Окно опрашивается и перебор прерывается в узлах стороны корня. }
-function ABNode(Mover, Depth, Alpha, Beta: Integer; Reply: Boolean; PosKey: QWord): Integer;
+  обходом всей доски. Окно опрашивается и перебор прерывается в узлах стороны корня. Ply —
+  полуходов от корня: конец партии через Ply полуходов стоит Inf - Ply (проигрыш -Inf + Ply),
+  поэтому из выигрышей выбирается самый быстрый, а проигрыш оттягивается. }
+function ABNode(Mover, Depth, Alpha, Beta: Integer; Reply: Boolean; PosKey: QWord;
+  Ply: Integer): Integer;
 var
   SavedMasks: TMasks;
   m, Count, Piece, V, Alpha0, Beta0: Integer;
@@ -1241,11 +1343,11 @@ var
   function Child(A, B: Integer): Integer;
   begin
     if not Reply then
-      Result := -ABNode(3 - Mover, Depth, -B, -A, True, ChildKey)
+      Result := -ABNode(3 - Mover, Depth, -B, -A, True, ChildKey, Ply + 1)
     else if Depth = 1 then
-      Result := -QSearch(3 - Mover, -B, -A, 1)
+      Result := -QSearch(3 - Mover, -B, -A, 1, Ply + 1)
     else
-      Result := -ABNode(3 - Mover, Depth - 1, -B, -A, False, ChildKey);
+      Result := -ABNode(3 - Mover, Depth - 1, -B, -A, False, ChildKey, Ply + 1);
   end;
 
   { Оценка m-го хода (principal variation search): первый ход — с окном (Alpha, Beta), остальные
@@ -1289,7 +1391,7 @@ begin
   Key := PosKey;
   if Reply then
     Key := Key xor ZReply;
-  if TTProbe(Key, Depth, Alpha, Beta, V, First) then
+  if TTProbe(Key, Depth, Alpha, Beta, Ply, V, First) then
     Exit(V);
   Alpha0 := Alpha;
   Beta0 := Beta;
@@ -1317,8 +1419,11 @@ begin
   begin
     SimpleMovesM(Mover, SimCntD[Mover, Depth], SimListD[Mover, Depth]);
     Count := SimCntD[Mover, Depth];
-    if (Count = 0) and Poddavki then
-      Result := Inf;  // в поддавках ходить нечем — выигрыш
+    if Count = 0 then  // ходить нечем — конец партии: чем раньше выигрыш, тем он дороже
+      if Poddavki then
+        Result := Inf - Ply
+      else
+        Result := -Inf + Ply;
     ScoreMoves(SimListD[Mover, Depth], Count, Mover, Reply, Depth, First);
     for m := 1 to Count do
     begin
@@ -1340,7 +1445,7 @@ begin
       end;
     end;
   end;
-  TTStore(Key, Depth, Result, Alpha0, Beta0, Best);
+  TTStore(Key, Depth, Result, Alpha0, Beta0, Ply, Best);
 end;
 
 { Корень альфа-беты. Каждый ход сначала проверяется нулевым окном (лучшее - 1, лучшее), а не
@@ -1424,13 +1529,13 @@ begin
         ChildKey := KeyAfterSimple(RootKey, SimListD[Side, Depth][m], Piece);
       end;
       if Result = -Inf then
-        V := -ABNode(3 - Side, d, -Inf - 1, 1 - Result, True, ChildKey)
+        V := -ABNode(3 - Side, d, -Inf - 1, 1 - Result, True, ChildKey, 1)
       else
       begin
         // нулевое окно (лучшее - 1, лучшее): не хуже ли ход лучшего; не хуже — точная оценка
-        V := -ABNode(3 - Side, d, -Result, 1 - Result, True, ChildKey);
+        V := -ABNode(3 - Side, d, -Result, 1 - Result, True, ChildKey, 1);
         if V >= Result then
-          V := -ABNode(3 - Side, d, -Inf - 1, 1 - Result, True, ChildKey);
+          V := -ABNode(3 - Side, d, -Inf - 1, 1 - Result, True, ChildKey, 1);
       end;
       Vals^[m] := V;
       Result := Max(Result, V);
