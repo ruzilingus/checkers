@@ -299,14 +299,19 @@ const
     f8): охраняет тыл, не пускает соперника в дамки. EvCenter — шашка в центре: c5, d4, e5, f4.
     EvRow — надбавка шашке на её 2..6-й горизонтали (считая от своего края), EvNear7 и
     EvNearFree7 — на 7-й, когда поле превращения впереди занято и когда свободно. EvKing — к
-    цене дамки. Веса подобраны SPSA по партиям движка с самим собой и проверены матчами против
-    прежних (verify/match.py). }
-  EvBack = 600;
-  EvCenter = 301;
-  EvRow: array[2..6] of Integer = (-25, -104, -10, -123, 745);
-  EvNear7 = 721;
-  EvNearFree7 = 2715;
-  EvKing = -6463;
+    цене дамки, EvKingMain — дамке на большаке (a1-h8). EvFile — шашке по её вертикали, от a до h.
+    Веса подобраны SPSA по партиям движка с самим собой и проверены матчами против прежних
+    (verify/match.py). }
+  EvBack = 577;
+  EvCenter = 324;
+  EvRow: array[2..6] of Integer = (-9, -243, -121, -152, 675);
+  EvNear7 = 749;
+  EvNearFree7 = 3005;
+  EvKing = -6844;
+  EvKingMain = 684;
+  EvFile: array[1..8] of Integer = (-145, -129, -31, 0, 0, -31, -129, -145);
+  { Поля большака a1-h8 в масках. }
+  MainDiag = QWord($8040201008040201);
 
 { Слагаемые оценки доски Bd с масками Mk: обходятся только шашки, дамки считаются числом битов.
   W и B — фигуры белых и чёрных: шашка 10000 + 100 за каждую горизонталь от своего края (первая —
@@ -318,8 +323,8 @@ var
 begin
   W := 30000 * BitCount(Mk.Kings[1]);
   B := 30000 * BitCount(Mk.Kings[2]);
-  PW := EvKing * BitCount(Mk.Kings[1]);
-  PB := EvKing * BitCount(Mk.Kings[2]);
+  PW := EvKing * BitCount(Mk.Kings[1]) + EvKingMain * BitCount(Mk.Kings[1] and MainDiag);
+  PB := EvKing * BitCount(Mk.Kings[2]) + EvKingMain * BitCount(Mk.Kings[2] and MainDiag);
   m := Mk.Men[1];
   while m <> 0 do
   begin
@@ -336,6 +341,7 @@ begin
       Inc(PW, EvBack);
     if ((j = 4) and ((i = 4) or (i = 6))) or ((j = 5) and ((i = 3) or (i = 5))) then
       Inc(PW, EvCenter);
+    Inc(PW, EvFile[i]);
     if (j >= 2) and (j <= 6) then
       Inc(PW, EvRow[j])
     else if j = 7 then
@@ -362,6 +368,7 @@ begin
       Inc(PB, EvBack);
     if ((j = 4) and ((i = 4) or (i = 6))) or ((j = 5) and ((i = 3) or (i = 5))) then
       Inc(PB, EvCenter);
+    Inc(PB, EvFile[i]);
     if (j >= 3) and (j <= 7) then
       Inc(PB, EvRow[9 - j])
     else if j = 2 then
