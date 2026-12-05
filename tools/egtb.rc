@@ -1,0 +1,5 @@
+// Эндшпильная база для EndgameData.pas: сжатый файл генератора tools/egtbgen.lpr.
+// Сборка ресурса (из корня проекта; путь к файлу ниже — от папки tools):
+//   lib/egtb/egtbgen.exe lib/egtb/egtb4.bin
+//   fpcres tools/egtb.rc -of res -o egtb.res
+EGTB RCDATA "../lib/egtb/egtb4.z"

@@ -13,7 +13,7 @@ program regress;
 {$Q-}{$R-}
 
 uses
-  Windows, SysUtils, Classes, Engine, TestKit;
+  Windows, SysUtils, Classes, Engine, EndgameData, TestKit;
 
 const
   CapPositions = 200000;

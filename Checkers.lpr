@@ -5,7 +5,7 @@ program Checkers;
 {$mode delphi}{$H+}
 
 uses
-  Interfaces, Forms, MainWindow, ColorsWindow;
+  Interfaces, Forms, MainWindow, ColorsWindow, EndgameData;
 
 {$R *.res}
 

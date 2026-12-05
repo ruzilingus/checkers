@@ -108,6 +108,9 @@ function RootCount(Side, Depth: Integer): Integer;
 
 implementation
 
+uses
+  Endgame;
+
 var
   { Ходы узлов перебора: [сторона, глубина]. }
   CapCntD, SimCntD: array[1..2, 1..MaxDepth] of Integer;
@@ -896,6 +899,64 @@ begin
   end;
 end;
 
+{ На доске не больше четырёх фигур (EgMaxPieces) — позиция может быть в эндшпильной базе:
+  после снятия четырёх младших битов масок ничего не осталось. Проверка в каждом узле перебора,
+  поэтому встраивается, а сама база спрашивается только в эндшпиле (EgProbe). }
+function FewPieces: Boolean; inline;
+var
+  All: QWord;
+begin
+  All := Masks.Men[1] or Masks.Men[2] or Masks.Kings[1] or Masks.Kings[2];
+  All := All and (All - 1);
+  All := All and (All - 1);
+  All := All and (All - 1);
+  All := All and (All - 1);
+  Result := All = 0;
+end;
+
+const
+  { Ответ EgProbe. }
+  ProbeNone = 0;     // позиции в базе нет
+  ProbeDecided = 1;  // выигрыш или проигрыш: оценка готова
+  ProbeDraw = 2;     // ничья
+  { Ничья из базы стоит оценку позиции, уменьшенную в DrawScale раз, — в позиции без взятий
+    (DrawValue): если бы все ничьи стоили 0, в ничейной позиции все ходы были бы равны, и движок
+    отдавал бы фигуры, не теряя ничьей. Так из ничьих выбирается та, где больше материала, а
+    любая ничья хуже перевеса и лучше проигрыша за пределами базы. Позиции со взятием оценка не
+    верна (фигура вот-вот будет снята), поэтому там узел делает взятия, а базу спрашивают уже
+    после них. }
+  DrawScale = 16;
+
+{ Позиция Board (маски Masks, не больше четырёх фигур — FewPieces) с ходом Mover в эндшпильной
+  базе (Endgame.pas). ProbeDecided — V: оценка для Mover в мерах перебора, конец партии через
+  d полуходов от узла — Inf - (Ply + d) или -Inf + (Ply + d). ProbeDraw — ничья, оценку даёт
+  узел (DrawValue). ProbeNone — позиции в базе нет: поддавки, база не загружена или у стороны
+  нет фигур. }
+function EgProbe(Mover, Ply: Integer; out V: Integer): Integer;
+var
+  d: Integer;
+begin
+  Result := ProbeNone;
+  if Poddavki or (Length(EgData) = 0) then
+    Exit;
+  d := EgValue(Masks.Men[1], Masks.Kings[1], Masks.Men[2], Masks.Kings[2], Mover);
+  if (d < 0) or (d = EgUnused) then
+    Exit;
+  if d = EgDraw then
+    Exit(ProbeDraw);
+  if Odd(d) then
+    V := Inf - (Ply + d)
+  else
+    V := -Inf + (Ply + d);
+  Result := ProbeDecided;
+end;
+
+{ Оценка ничьей из базы для Mover в позиции без взятий (см. DrawScale). }
+function DrawValue(Mover: Integer): Integer; inline;
+begin
+  Result := EvalM(Mover) div DrawScale;
+end;
+
 { Доигрывание взятий в листьях (quiescence search), в том числе в поддавках. Бить
   обязательно, поэтому позиция, где ходящая сторона может бить, ещё не решена: без
   доигрывания размен, начатый на последнем ходу перебора, оценивается так, будто ответить на
@@ -919,12 +980,21 @@ var
   SavedMasks: TMasks;
   m, V, Piece: Integer;
   CV: TCapVals;
+  Drawn: Boolean;
 begin
+  Drawn := False;
+  if FewPieces then
+    case EgProbe(Mover, Ply, V) of
+      ProbeDecided: Exit(V);
+      ProbeDraw: Drawn := True;
+    end;
   if QPly > MaxQPly then
     Exit(EvalM(Mover));
   CaptureMovesM(Mover, QCnt[QPly], QList[QPly]);
   if QCnt[QPly] = 0 then
   begin
+    if Drawn then
+      Exit(DrawValue(Mover));
     if HasMoveM(Mover) then
       Exit(EvalM(Mover));
     if Poddavki then  // ходить нечем — конец партии
@@ -954,11 +1024,18 @@ function FullSearchM(Side, Depth, Ply: Integer): Integer; forward;
 function ReplyValue(Side, Depth, Ply: Integer): Integer;
 var
   SavedMasks: TMasks;
-  Opp, r, Piece: Integer;
+  Opp, r, Piece, V: Integer;
   Save2: TBoard;
   Mv: TSimpleMove;
+  Drawn: Boolean;
 begin
   Opp := 3 - Side;
+  Drawn := False;
+  if FewPieces then
+    case EgProbe(Opp, Ply, V) of
+      ProbeDecided: Exit(-V);
+      ProbeDraw: Drawn := True;
+    end;
   CaptureMovesM(Opp, CapCntD[Opp, Depth], CapListD[Opp, Depth]);
   Result := Inf;
   for r := 1 to CapCntD[Opp, Depth] do
@@ -975,6 +1052,8 @@ begin
   end;
   if CapCntD[Opp, Depth] = 0 then
   begin
+    if Drawn then
+      Exit(-DrawValue(Opp));
     SimpleMovesM(Opp, SimCntD[Opp, Depth], SimListD[Opp, Depth]);
     if SimCntD[Opp, Depth] = 0 then  // сопернику ходить нечем — конец партии
       if Poddavki then
@@ -1005,11 +1084,18 @@ var
   m, V, Piece: Integer;
   Save1: TBoard;
   Mv: TSimpleMove;
+  Drawn: Boolean;
 begin
   Result := -Inf;
   SearchPoll;
   if Closing or StopSearch then
     Exit;
+  Drawn := False;
+  if (Ply > 0) and FewPieces then  // корень ходы перебирает всегда: ему нужны RootValues
+    case EgProbe(Side, Ply, V) of
+      ProbeDecided: Exit(V);
+      ProbeDraw: Drawn := True;
+    end;
   CaptureMovesM(Side, CapCntD[Side, Depth], CapListD[Side, Depth]);
   if CapCntD[Side, Depth] > 0 then
     for m := 1 to CapCntD[Side, Depth] do
@@ -1026,6 +1112,8 @@ begin
     end
   else
   begin
+    if Drawn then
+      Exit(DrawValue(Side));
     SimpleMovesM(Side, SimCntD[Side, Depth], SimListD[Side, Depth]);
     if SimCntD[Side, Depth] = 0 then  // ходить нечем — конец партии
       if Poddavki then
@@ -1345,6 +1433,7 @@ var
   CV: TCapVals;
   Key, ChildKey: QWord;
   First, Best, Mv: TSimpleMove;
+  Drawn: Boolean;
 
   { Оценка для Mover позиции после его хода с окном (A, B); ChildKey — её ключ. }
   function Child(A, B: Integer): Integer;
@@ -1395,6 +1484,12 @@ begin
     Halt(3);
   end;
   {$ENDIF}
+  Drawn := False;
+  if FewPieces then
+    case EgProbe(Mover, Ply, V) of
+      ProbeDecided: Exit(V);
+      ProbeDraw: Drawn := True;
+    end;
   Key := PosKey;
   if Reply then
     Key := Key xor ZReply;
@@ -1424,6 +1519,8 @@ begin
   end
   else
   begin
+    if Drawn then
+      Exit(DrawValue(Mover));
     SimpleMovesM(Mover, SimCntD[Mover, Depth], SimListD[Mover, Depth]);
     Count := SimCntD[Mover, Depth];
     if Count = 0 then  // ходить нечем — конец партии: чем раньше выигрыш, тем он дороже

@@ -7,7 +7,7 @@ program abcheck;
 {$mode delphi}{$H+}
 
 uses
-  SysUtils, Engine, TestKit;
+  SysUtils, Engine, EndgameData, TestKit;
 
 var
   Total, MaxLv, c, Side, Lv, i, n1, n2, BestF, BestA, Bad: Integer;

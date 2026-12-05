@@ -12,7 +12,7 @@ program player;
 {$Q-}{$R-}
 
 uses
-  Windows, SysUtils, Engine;
+  Windows, SysUtils, Engine, EndgameData;
 
 var
   Freq: Int64;
